@@ -5,7 +5,7 @@ import kotlin.reflect.KProperty
 /**
  * 可释放资源的统一接口。
  *
- * [Signal]、[Memo]、[Effect] 都实现该接口，[dispose] 必须幂等。
+ * [Signal]、[Memo]、[Effect]、[ValueConsumer] 都实现该接口，[dispose] 必须幂等。
  *
  * @author lignting
  * @since 0.0.1

@@ -5,8 +5,10 @@
 
 ## 模块定位
 
-- 值从 `Signal` 流入，经 `Memo` 派生，最后由 `Effect` 落到 DOM、日志等副作用上。
-- 一次写入只负责「标记脏」，真正的 effect 执行由调度器在微任务里统一 flush，
+- 值从 `Signal` 流入，经 `Memo` 派生，最后由 `Effect` 或 `consume` 落到 DOM、日志等副作用上。
+  `Effect` 自己决定做什么；`consume` 只算「该写什么值」，写入端由宿主注入。
+- `Value` 是常量与信号共同实现的只读抽象，让上层用同一类型接收编译期常量与运行期信号。
+- 一次写入只负责「标记脏」，真正的执行由调度器在微任务里统一 flush，
   因此同一个事件循环内的多次写入只会刷新一次。
 - 门面（public）与节点（internal）严格分离：门面只做属性委托，依赖追踪、脏标记、
   循环检测、调度这些图逻辑全部在节点层。
@@ -24,42 +26,43 @@ core/reactive/
     │   ├── scheduler.kt             微任务批量调度
     │   └── utils.kt                 异常类型与 logger
     └── jsTest/kotlin/org/lignting/thestar/reactive/
-        └── *Test.kt                 10 个测试文件，见下文逐行说明
+        └── *Test.kt                 12 个测试文件，见下文逐行说明
 ```
 
 ## 源文件导读
 
-> 粒度说明：源文件 5 个（少于 8 个）逐个展开 3~5 行；测试文件 10 个（8~20 个区间）
+> 粒度说明：源文件 5 个（少于 8 个）逐个展开 3~5 行；测试文件 12 个（8~20 个区间）
 > 每个只写一行。后续模块新增文件时，按这个规则重新分档。
 
 ### `index.kt` — 公开入口
 
-模块唯一的 public 函数集合：`signal`、`memo`、`effect`、`untrack`、`batch`。
+模块唯一的 public 函数集合：`signal`、`memo`、`effect`、`consume`、`untrack`、`batch`。
 职责只有「把工厂参数转成对应的 Node，再包一层门面」，不含任何图算法。
 两个容易忽略的行为：`effect` 创建时同步执行一次并把异常记日志后吞掉（保证调用方一定
-拿得到句柄）；`batch` 用 try/finally 维护深度计数器，异常路径也能正确回落。
+拿得到句柄）；`consume` 创建时同步执行一次、异常直接抛给调用方，之后只按显式订阅列表响应。
 只想用 API 的读者看完这个文件就够了。
 
 ### `types.kt` — 门面层
 
-`Disposable` 接口、`Observables`/`Writable` 两个属性委托协议、`Basic` 基类，
-以及 `Signal`/`Memo`/`Effect` 三个门面类型，构造器全部 `internal`。
+`Value` 值抽象、`Disposable` 接口、`Observables`/`Writable` 两个属性委托协议、`Basic` 基类，
+以及 `Signal`/`Memo`/`Effect`/`ValueConsumer` 四个门面类型，构造器全部 `internal`。
 `Basic` 只做两件事：把 `value` 转发给底层节点的 `read()`，以及 `dispose` 时
 先双向解绑再交给节点清理。写新门面类型时照抄这里的分层，不要把逻辑塞进门面。
 
-### `core.kt` — 节点模型（模块 55% 的实现）
+### `core.kt` — 节点模型（模块 60% 的实现）
 
 `TrackingContext` 全局追踪上下文、`ObservedNode`/`ObserverNode`/`WritableNode`
-三层接口、`BasicObservedNode`/`BasicObserverNode` 基类，以及 `SignalNode`/
-`MemoNode`/`EffectNode` 三个节点实现。脏标记传播、循环依赖检测、依赖原子重建、
-批量写入入口都在这里。读它之前先读 `architecture.md`，否则容易迷失在接口默认方法里。
+三层接口、`PendingTask` 待办抽象、`BasicObservedNode`/`BasicObserverNode` 基类，
+以及 `SignalNode`/`MemoNode`/`EffectNode`/`ValueConsumerNode` 四个节点实现。
+脏标记传播（含单点失败隔离）、循环依赖检测、依赖原子重建、批量写入入口都在这里。
+读它之前先读 `architecture.md`，否则容易迷失在接口默认方法里。
 
 ### `scheduler.kt` — 调度
 
 `schedulerScope`（默认 `Dispatchers.Main`）、`scheduleFlush`、`flushEffects`
 与测试专用的 `resetSchedulerScope`。核心是三个短路条件——batch 未结束、已有 flush
-在排队、没有待执行 effect——保证不重复提交、不空转。改调度行为必须同时看
-`core.kt` 里 `EffectNode.markDirty` 的登记逻辑。
+在排队、没有待执行任务——保证不重复提交、不空转；作用域不可用时复位 `scheduled`，
+避免后续写入永远调度不了。改调度行为必须同时看 `core.kt` 里各节点的 `markDirty` 登记逻辑。
 
 ### `utils.kt` — 异常与日志
 
@@ -80,6 +83,8 @@ core/reactive/
 | `CircularDependencyTest.kt` | 直接/间接自引用抛 `CircularDependencyException`、eager 路径同样拦截、异常后依赖回滚、菱形共享不误报 |
 | `DisposableTest.kt` | 三个门面都实现 `Disposable`、dispose 幂等、dispose 后上下游关系被清理 |
 | `IntegrationTest.kt` | 多 API 协同：TODO 应用、表单级联、复杂依赖图、动态订阅、错误恢复、混合模式 |
+| `ValueConsumerTest.kt` | 同一消费者承载切类名/写变量、初始同步执行、批量合并、显式订阅边界、常量、重复订阅、释放与异常后订阅存活 |
+| `FailureIsolationTest.kt` | 单个下游重算异常不阻断兄弟节点标记、调度作用域取消后 `scheduled` 复位 |
 | `StressTest.kt` | 万级信号、深链、宽扇出、大批量 batch、创建销毁循环；只断言正确性不断言耗时 |
 
 ## 推荐阅读顺序
@@ -97,12 +102,13 @@ core/reactive/
 ```mermaid
 graph LR
     W["signal.value = x"] --> WD["WritableNode.write<br/>等值短路"]
-    WD --> MD["markDirty<br/>顺 observers 传播"]
+    WD --> MD["markDirty<br/>顺 observers 传播（单个失败不阻断）"]
     MD -->|Memo| R["下游 Memo 标脏"]
-    MD -->|Effect| P["pendingEffects 登记"]
+    MD -->|Effect / ValueConsumer| P["pendingTasks 登记"]
     P --> SF["scheduleFlush"]
     SF -->|微任务| FL["flushEffects<br/>快照 + 清空 + 异常隔离"]
     FL --> EX["EffectNode.execute<br/>重建 sources"]
+    FL --> CW["ValueConsumerNode.execute<br/>compute → write"]
     R --> RD["下次 read() 时 recompute"]
 ```
 
@@ -123,7 +129,7 @@ graph LR
 
 ## 继续阅读
 
-- [架构与关键技术点](../doc/module/core/reactive/architecture.md) — 脏标记、循环检测、原子依赖重建、批量调度
-- [快速上手](../doc/module/core/reactive/guide.md) — 从零写一个响应式页面
-- [API 速览](../doc/module/core/reactive/api.md) — 每个 API 一行描述 + 最小用法
-- [API 参考](../doc/module/core/reactive/api/index.md) — 由 KDoc 提取的完整条目
+- [架构与关键技术点](../../doc/module/core/reactive/architecture.md) — 脏标记、循环检测、原子依赖重建、批量调度、值消费者
+- [快速上手](../../doc/module/core/reactive/guide.md) — 从零写一个响应式页面
+- [API 速览](../../doc/module/core/reactive/api.md) — 每个 API 一行描述 + 最小用法
+- [API 参考](../../doc/module/core/reactive/api/index.md) — 由 KDoc 提取的完整条目

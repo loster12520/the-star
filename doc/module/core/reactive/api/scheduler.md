@@ -32,7 +32,7 @@
 重置调度器作用域（仅供测试使用）。
 
 - **关键设计点**：除了替换作用域，还重置 [TrackingContext](core.md#t-trackingcontext) 的全局状态，
-  避免前一个用例遗留的待执行 effect / batch 深度污染后续用例。
+  避免前一个用例遗留的待执行任务 / batch 深度污染后续用例。
 
 调用示例（在 `runTest` 中）：
 
@@ -58,12 +58,13 @@ fun test() = runTest {
 
 **internal** · 函数
 
-按需调度一次 effect flush。
+按需调度一次 flush。
 
 - **关键设计点**：
   - [batch](index.md#f-batch) 深度大于 0 时直接返回，把 flush 推迟到最外层 batch 结束；
   - [TrackingContext.scheduled](core.md#m-trackingcontext-scheduled) 防止同一轮重复提交协程任务；
-  - 没有待执行 effect 时不创建协程，避免空转。
+  - 没有待执行任务时不创建协程，避免空转；
+  - 作用域已取消或启动失败时复位 `scheduled`：协程体不会执行，不复位会让后续写入永远无法再调度。
 
 | 标签 | 内容 |
 |---|---|
@@ -76,11 +77,11 @@ fun test() = runTest {
 
 **internal** · 私有函数
 
-批量执行当前积压的 effect。
+批量执行当前积压的任务。
 
 - **关键设计点**：
-  - 先快照再清空，执行期间新产生的 effect 留到下一轮处理；
-  - 单个 effect 的异常被隔离记录，不影响同批其他 effect。
+  - 先快照再清空，执行期间新产生的任务留到下一轮处理；
+  - 单个任务的异常被隔离记录，不影响同批其他任务。
 
 | 标签 | 内容 |
 |---|---|

@@ -19,7 +19,7 @@ internal var schedulerScope: CoroutineScope = CoroutineScope(Dispatchers.Main)
  * 重置调度器作用域（仅供测试使用）。
  *
  * 关键设计点：除了替换作用域，还重置[TrackingContext]的全局状态，
- * 避免前一个用例遗留的待执行 effect / batch 深度污染后续用例。
+ * 避免前一个用例遗留的待执行任务 / batch 深度污染后续用例。
  *
  * 调用示例（在 `runTest` 中）：
  * ```kotlin

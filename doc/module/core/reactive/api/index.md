@@ -4,7 +4,7 @@
 > 本文件是人工摘录，**改源码注释时必须同步本文件**；条目不得新增源码里没有的结论。
 > [返回 API 速览](../api.md) · [原理剖析](../architecture.md) · [快速上手](../guide.md)
 
-模块唯一公开入口：五个顶层工厂函数，负责「参数 → 节点 → 门面」的组装，不含图算法。
+模块唯一公开入口：六个顶层函数，负责「参数 → 节点 → 门面」的组装，不含图算法。
 用法示例见 [API 速览 · 工厂函数](../api.md#工厂函数indexkt)。
 
 ---
@@ -72,6 +72,31 @@
 
 ---
 
+<a id="f-consume"></a>
+### `consume(sources: List<Value<*>>, compute: () -> T, write: (T) -> Unit): ValueConsumer<T>`
+
+**公开** · 工厂函数
+
+订阅一组值，变更后计算并写入一次结果。
+
+- **关键设计点**：
+  - 依赖只来自 `sources`：计算过程不会建立隐式依赖，读到未列出的值不会触发重算；
+  - 创建时同步执行一次，保证调用方绑定后立即可见；之后由调度器在微任务中批量执行；
+  - 一批上游写入只产生一次下游写入；初始执行异常会向调用方抛出，此时不留下任何订阅。
+
+| 标签 | 内容 |
+|---|---|
+| `@param sources` | 需要订阅的值，可混入常量实现（常量没有节点，不参与订阅） |
+| `@param compute` | 把当前值换算成一次写入所需的数据 |
+| `@param write` | 实际写入动作，由宿主注入 |
+| `@return` | 用于停止订阅的消费者句柄 |
+| `@see` | [ValueConsumer](types.md#t-valueconsumer) |
+| `@since` | 0.0.1 |
+
+> 计算与写入分离，是为了让核心模块只算「该写什么值」，具体写到哪个元素由宿主注入。
+
+---
+
 <a id="f-untrack"></a>
 ### `untrack(callback: () -> T): T`
 
@@ -120,5 +145,6 @@
 | `signal` | 顶层函数 | [f-signal](#f-signal) |
 | `memo` | 顶层函数 | [f-memo](#f-memo) |
 | `effect` | 顶层函数 | [f-effect](#f-effect) |
+| `consume` | 顶层函数 | [f-consume](#f-consume) |
 | `untrack` | 顶层函数 | [f-untrack](#f-untrack) |
 | `batch` | 顶层函数 | [f-batch](#f-batch) |

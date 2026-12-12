@@ -267,7 +267,7 @@ internal interface WritableNode<T> : ObservedNode<T> {
 /**
  * 观察者节点的公共能力，维护自己订阅的上游集合。
  *
- * [MemoNode] 与 [EffectNode] 都实现该接口；依赖在每次执行时重建，以保证动态依赖正确。
+ * [MemoNode] 与 [EffectNode] 在每次执行时重建依赖；[ValueConsumerNode] 则按显式订阅表维护。
  *
  * @author lignting
  * @since 0.0.1
@@ -417,6 +417,7 @@ internal class MemoNode<T>(
      * 关键设计点：
      * - eager 且已初始化时同步重算，值没变就不再向下游传播
      * - 重算抛异常时保持[ObservedNode.dirty]，解除循环后可重试
+     * - 重算成功后若值有变化，下游通知同样隔离单个失败
      */
     override fun markDirty() {
         if (dirty) return

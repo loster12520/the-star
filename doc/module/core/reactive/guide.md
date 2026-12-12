@@ -21,8 +21,9 @@ kotlin {
 }
 ```
 
-可用的公开 API 很小：`signal`、`memo`、`effect`、`untrack`、`batch` 五个工厂函数，
-`Signal`、`Memo`、`Effect` 三个门面类型，外加 `Disposable` 接口和两个异常。
+可用的公开 API 很小：`signal`、`memo`、`effect`、`consume`、`untrack`、`batch` 六个工厂函数，
+`Signal`、`Memo`、`Effect`、`ValueConsumer` 四个门面类型，`Value` 值抽象，
+外加 `Disposable` 接口和两个异常。
 **没有 `computed`，也没有 `Signal(...)` 构造器**——后者是 `internal`，只能用 `signal(...)` 创建。
 
 ## 1. 五分钟跑通
@@ -150,7 +151,39 @@ val total = memo(eager = true) { items.value.sumOf { it.price } }
 
 不确定就用默认惰性——它是零成本起点。
 
-## 7. 生命周期：记得释放
+## 7. 把值交给宿主写入：`consume`
+
+`effect` 适合「自己动手写」；当写入端由外部注入（例如样式运行时把结果交给宿主）时，用 `consume`：
+
+```kotlin
+import org.lignting.thestar.reactive.consume
+import org.lignting.thestar.reactive.signal
+
+val width = signal(4)
+val visible = signal(true)
+val host = document.getElementById("box") as HTMLElement
+
+val binding = consume(
+    sources = listOf(width, visible),
+    compute = { if (visible.value) mapOf("--w" to "${width.value}px") else emptyMap() },
+    write = { vars -> vars.forEach { (name, value) -> host.style.setProperty(name, value) } },
+)
+// 创建时同步写入一次；之后改 width / visible，微任务里再写一次
+
+binding.dispose()   // 停止订阅
+```
+
+| | `effect` | `consume` |
+|---|---|---|
+| 依赖来源 | 执行时自动追踪 | 只在 `sources` 里显式声明 |
+| 输出 | 自己执行整段代码 | 算出一个值交给 `write` |
+| 初始执行 | 同步，异常被吞进日志 | 同步，异常抛给调用方 |
+| 适合 | 组件内自闭环的副作用 | 把结果交给宿主（DOM、样式、埋点） |
+
+- 常量也能放进 `sources`：它没有节点，不参与订阅，只作为计算输入。
+- `compute` 里读到的值如果不在 `sources` 里，**不会**触发重算——这是显式订阅的代价，也是它的确定性。
+
+## 8. 生命周期：记得释放
 
 ```kotlin
 class CounterWidget(private val host: HTMLElement) {
@@ -169,10 +202,11 @@ class CounterWidget(private val host: HTMLElement) {
 ```
 
 - `Effect.dispose()`：停止监听、从待执行队列移除，之后写入不再触发它。
+- `ValueConsumer.dispose()`：停止订阅、从待执行队列移除，之后上游写入不再触发写入回调。
 - `Memo.dispose()`：断开上游、清空下游，等于从图里摘除。
 - `dispose` 幂等，重复调用安全；但**不要释放后继续读 `memo.value`**——它的依赖已经没了。
 
-## 8. 给自己的用法写测试
+## 9. 给自己的用法写测试
 
 异步行为必须用测试调度器驱动，否则「写完立刻断言」永远拿到旧值：
 
@@ -200,7 +234,7 @@ class CounterTest {
 > 外部模块测试自己的响应式代码时，请在自己的测试里用 `Dispatchers.setMain` 提供 Main，
 > 或者把测试放进 `core/reactive` 的 `jsTest` 源集。
 
-## 9. 常见坑
+## 10. 常见坑
 
 1. **`effect` 创建时就同步执行一次**，不是「等第一次变更」。初始化逻辑可以直接写在里面。
 2. **写完不会立刻看到结果**：flush 在微任务里。同步代码里连续断言会失败，测试要 `runCurrent()`，浏览器里等一帧。
@@ -210,8 +244,10 @@ class CounterTest {
 6. **Node / 无 DOM 环境下没有 `Dispatchers.Main`**：不换调度器的话，第一次写入就会抛异常。测试永远先 `resetSchedulerScope(this)`。
 7. **忘记 `dispose` 会泄漏**：effect 会一直挂在信号的下游集合里，直到进程结束。
 8. **不要用 `Signal(...)` 或 `computed`**：前者是 `internal` 构造器，后者根本不存在。仓库里的 `example/clock` 已按当前 API 修正，可以直接照着抄。
+9. **`consume` 的 `sources` 是唯一触发源**：`compute` 里顺手读的 signal 不会订阅，漏写就会「改了不更新」；常量放进去只是为了计算时能读到。
+10. **`consume` 初始计算失败会直接抛出来**，且不会留下订阅；`effect` 的初始异常则是记日志后吞掉。两者语义不同，别混着用。
 
-## 10. 下一步
+## 11. 下一步
 
 - 想理解「为什么这么设计」→ [architecture.md](architecture.md)
 - 想查某个 API 的确切签名与异常 → [api.md](api.md) 或 [api/index.md](api/index.md)

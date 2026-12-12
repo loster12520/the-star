@@ -4,7 +4,8 @@
 > 本文件是人工摘录，**改源码注释时必须同步本文件**；条目不得新增源码里没有的结论。
 > [返回 API 速览](../api.md) · [原理剖析](../architecture.md) · [快速上手](../guide.md)
 
-响应式图的核心实现：全局追踪上下文、三层节点接口、两个基类与三个具体节点。
+响应式图的核心实现：全局追踪上下文、三层节点接口、待办任务抽象、两个基类、三个具体节点
+与一个值消费者节点。
 本文件里的符号**全部是 `internal`**，应用代码不直接接触；原理说明见
 [architecture.md 第 2–8 节](../architecture.md)。
 
@@ -48,11 +49,11 @@
 用于判断是否需要立即调度副作用。`batchDepth > 0` 时积压到最外层 `batch` 结束时统一
 [scheduleFlush](scheduler.md#f-scheduleflush)。
 
-<a id="m-trackingcontext-pendingeffects"></a>
-#### `TrackingContext.pendingEffects: MutableSet<EffectNode>`
+<a id="m-trackingcontext-pendingtasks"></a>
+#### `TrackingContext.pendingTasks: MutableSet<PendingTask>`
 
-当前生效的 [EffectNode](#t-effectnode) 池。[effect](index.md#f-effect) 调用时，
-会往池内注入其 `EffectNode`；调用 [EffectNode.dispose](#m-effectnode-dispose) 时会从池内移除。
+当前积压的待执行任务池。[effect](index.md#f-effect) 与值消费者在收到脏标记后把自己登记进来，
+由调度器在微任务中批量执行；调用 [EffectNode.dispose](#m-effectnode-dispose) 或消费者释放时会从池内移除。
 
 <a id="m-trackingcontext-scheduled"></a>
 #### `TrackingContext.scheduled: Boolean`
@@ -76,6 +77,45 @@
 |---|---|
 | `@param callback` | 需要在指定观察者上下文中执行的逻辑 |
 | `@return` | `callback` 的返回值 |
+| `@since` | 0.0.1 |
+
+---
+
+<a id="t-pendingtask"></a>
+### `interface PendingTask`
+
+**internal** · 接口
+
+可被调度器批量执行的待办任务。
+
+[EffectNode](#t-effectnode) 与消费者节点都实现该接口，调度器只依赖「执行一次」这一最小能力，
+不关心任务内部是副作用还是值写入。
+
+| 标签 | 内容 |
+|---|---|
+| `@since` | 0.0.1 |
+
+<a id="m-pendingtask-execute"></a>
+#### `PendingTask.execute()`
+
+在 flush 阶段执行一次；同一批次内被多次标记也只执行一次。
+
+---
+
+<a id="f-notifyobservers"></a>
+### `notifyObservers(observers: List<ObserverNode>): Throwable?`
+
+**internal** · 函数
+
+逐个通知下游观察者，并隔离单个观察者抛出的异常。
+
+- **关键设计点**：一个下游失败不能让其余下游漏掉脏标记，否则图会长期不一致；这里先跑完
+  全部观察者，再把首个异常（其余作为 suppressed）交给调用方决定如何收口。
+
+| 标签 | 内容 |
+|---|---|
+| `@param observers` | 下游观察者快照 |
+| `@return` | 首个异常；全部成功时为 `null` |
 | `@since` | 0.0.1 |
 
 ---
@@ -152,8 +192,10 @@
 
 标记节点为脏，并把脏标记传播给所有下游观察者。
 
-- **关键设计点**：先置 [dirty](#m-observednode-dirty) 再传播，重复标记会提前返回，
-  因此脏标记传播本身是环安全的，不需要额外的访问集合。
+- **关键设计点**：
+  - 先置 [dirty](#m-observednode-dirty) 再传播，重复标记会提前返回，因此传播本身是环安全的；
+  - 单个下游抛异常不会中断传播：先把其余观察者标记完，最后重抛首个异常；
+    否则一个 eager 派生值失败会让后面的兄弟节点永久漏标（见 [notifyObservers](#f-notifyobservers)）。
 
 <a id="m-observednode-compute"></a>
 #### `ObservedNode.compute(callback: () -> R): R`
@@ -200,7 +242,8 @@
 
 - **关键设计点**：
   - 先做结构相等判断，相同值不触发任何传播；
-  - 值变化后先标记直接观察者，再调度 effect flush。
+  - 值变化后先通知全部直接观察者（单个失败不阻断其余），再调度 flush；
+    异常在调度之后才抛给写入方（见 [notifyObservers](#f-notifyobservers)）。
 
 | 标签 | 内容 |
 |---|---|
@@ -215,8 +258,8 @@
 **internal** · 接口
 
 观察者节点的公共能力，维护自己订阅的上游集合。
-[MemoNode](#t-memonode) 与 [EffectNode](#t-effectnode) 都实现该接口；
-依赖在每次执行时重建，以保证动态依赖正确。
+[MemoNode](#t-memonode) 与 [EffectNode](#t-effectnode) 在每次执行时重建依赖；
+[ValueConsumerNode](#t-valueconsumernode) 则按显式订阅表维护。
 
 | 标签 | 内容 |
 |---|---|
@@ -325,7 +368,8 @@
 
 - **关键设计点**：
   - eager 且已初始化时同步重算，值没变就不再向下游传播；
-  - 重算抛异常时保持 [ObservedNode.dirty](#m-observednode-dirty)，解除循环后可重试。
+  - 重算抛异常时保持 [ObservedNode.dirty](#m-observednode-dirty)，解除循环后可重试；
+  - 重算成功后若值有变化，下游通知同样隔离单个失败。
 
 <a id="m-memonode-read"></a>
 #### `MemoNode.read(): T`
@@ -361,12 +405,12 @@
 ---
 
 <a id="t-effectnode"></a>
-### `class EffectNode(callback: () -> Unit) : BasicObserverNode, ObserverNode, Disposable`
+### `class EffectNode(callback: () -> Unit) : BasicObserverNode, ObserverNode, PendingTask, Disposable`
 
 **internal** · 类
 
 副作用节点，只订阅上游而不被下游订阅。脏标记时进入
-[TrackingContext.pendingEffects](#m-trackingcontext-pendingeffects)，由调度器在微任务中批量执行。
+[TrackingContext.pendingTasks](#m-trackingcontext-pendingtasks)，由调度器在微任务中批量执行。
 
 | 标签 | 内容 |
 |---|---|
@@ -396,6 +440,61 @@
 
 ---
 
+<a id="t-valueconsumernode"></a>
+### `class ValueConsumerNode<T : Any>(compute: () -> T, write: (T) -> Unit) : BasicObserverNode, PendingTask, Disposable`
+
+**internal** · 类
+
+值消费者节点：订阅一组上游值，变更时计算并写入一次结果。
+
+与 [EffectNode](#t-effectnode) 的区别是依赖来源：这里不靠执行时追踪，而是由调用方显式给出订阅列表，
+因此 `compute` 中读到未列出的值不会意外建立依赖。
+
+- **关键设计点**：
+  - 初始执行由 [consume](index.md#f-consume) 同步完成，保证绑定后立即可见；
+  - 之后只登记不执行，交给 [scheduleFlush](scheduler.md#f-scheduleflush) 在微任务中批量处理；
+  - 执行异常不清空订阅：调度器记录错误后，后续上游变更仍能再次触发。
+
+| 标签 | 内容 |
+|---|---|
+| `@param compute` | 把上游当前值换算成一次写入所需的数据 |
+| `@param write` | 实际写入动作，由宿主注入 |
+| `@since` | 0.0.1 |
+
+<a id="m-valueconsumernode-markdirty"></a>
+#### `ValueConsumerNode.markDirty()`
+
+标记脏并进入待执行集合。
+
+- **关键设计点**：待执行集合是 `Set`，同一批次内多次标记只会留下一个任务，
+  因此一批上游写入只产生一次下游写入。
+
+<a id="m-valueconsumernode-execute"></a>
+#### `ValueConsumerNode.execute()`
+
+执行一次「计算 + 写入」。
+
+- **关键设计点**：计算在非追踪上下文中执行，读到未列在订阅表里的值不会变成依赖。
+
+<a id="m-valueconsumernode-subscribe"></a>
+#### `ValueConsumerNode.subscribe(values: List<Value<*>>)`
+
+订阅一组值。
+
+- **关键设计点**：只有可观察的实现带节点，常量实现没有节点、直接跳过；
+  重复传入同一个值只会挂一次观察者。
+
+| 标签 | 内容 |
+|---|---|
+| `@param values` | 需要订阅的值 |
+
+<a id="m-valueconsumernode-dispose"></a>
+#### `ValueConsumerNode.dispose()`
+
+释放节点，清理订阅与待执行状态。
+
+---
+
 ## 本文件符号
 
 | 符号 | 可见性 | 锚点 |
@@ -403,6 +502,8 @@
 | `emptyObserver` | internal | [p-emptyobserver](#p-emptyobserver) |
 | `TrackingContext` | internal | [t-trackingcontext](#t-trackingcontext) |
 | `changeCurrentObserver` | internal | [f-changecurrentobserver](#f-changecurrentobserver) |
+| `PendingTask` | internal | [t-pendingtask](#t-pendingtask) |
+| `notifyObservers` | internal | [f-notifyobservers](#f-notifyobservers) |
 | `ReactiveNode` | internal | [t-reactivenode](#t-reactivenode) |
 | `ObservedNode` | internal | [t-observednode](#t-observednode) |
 | `WritableNode` | internal | [t-writablenode](#t-writablenode) |
@@ -412,3 +513,4 @@
 | `SignalNode` | internal | [t-signalnode](#t-signalnode) |
 | `MemoNode` | internal | [t-memonode](#t-memonode) |
 | `EffectNode` | internal | [t-effectnode](#t-effectnode) |
+| `ValueConsumerNode` | internal | [t-valueconsumernode](#t-valueconsumernode) |
