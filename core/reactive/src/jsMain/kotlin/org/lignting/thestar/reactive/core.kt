@@ -512,3 +512,78 @@ internal class EffectNode(
         TrackingContext.pendingTasks.remove(this)
     }
 }
+
+/**
+ * 值消费者节点：订阅一组上游值，变更时计算并写入一次结果。
+ *
+ * 与[EffectNode]的区别是依赖来源：这里不靠执行时追踪，而是由调用方显式给出订阅列表，
+ * 因此[compute]中读到未列出的值不会意外建立依赖。
+ *
+ * 关键设计点：
+ * - 初始执行由[consume]同步完成，保证绑定后立即可见
+ * - 之后只登记不执行，交给[scheduleFlush]在微任务中批量处理
+ * - 执行异常不清空订阅：调度器记录错误后，后续上游变更仍能再次触发
+ *
+ * @param compute 把上游当前值换算成一次写入所需的数据
+ * @param write 实际写入动作，由宿主注入
+ * @author lignting
+ * @since 0.0.1
+ */
+internal class ValueConsumerNode<T : Any>(
+    private val compute: () -> T,
+    private val write: (T) -> Unit,
+) : BasicObserverNode(), PendingTask, Disposable {
+
+    /** 是否已释放；释放后不再响应脏标记与调度。 */
+    private var disposed: Boolean = false
+
+    /**
+     * 标记脏并进入待执行集合。
+     *
+     * 关键设计点：待执行集合是 Set，同一批次内多次标记只会留下一个任务，
+     * 因此一批上游写入只产生一次下游写入。
+     */
+    override fun markDirty() {
+        if (disposed) return
+        TrackingContext.pendingTasks.add(this)
+        scheduleFlush()
+    }
+
+    /**
+     * 执行一次「计算 + 写入」。
+     *
+     * 关键设计点：计算在非追踪上下文中执行，读到未列在订阅表里的值不会变成依赖。
+     */
+    override fun execute() {
+        if (disposed) return
+        val next = emptyObserver.changeCurrentObserver(compute)
+        write(next)
+    }
+
+    /**
+     * 订阅一组值。
+     *
+     * 关键设计点：只有可观察的实现带节点，常量实现没有节点、直接跳过；
+     * 重复传入同一个值只会挂一次观察者。
+     *
+     * @param values 需要订阅的值
+     */
+    fun subscribe(values: List<Value<*>>) {
+        for (value in values) {
+            if (value !is Basic<*>) continue
+            val node = value.basicNode
+            addSource(node)
+            node.observers.add(this)
+        }
+    }
+
+    /**
+     * 释放节点，清理订阅与待执行状态。
+     */
+    override fun dispose() {
+        if (disposed) return
+        disposed = true
+        cleanupSources()
+        TrackingContext.pendingTasks.remove(this)
+    }
+}

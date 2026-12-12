@@ -165,3 +165,22 @@ class Effect internal constructor(
         node.dispose()
     }
 }
+
+/**
+ * 值消费者句柄，由[consume]创建。
+ *
+ * 订阅与写入逻辑全部在内部节点，句柄只负责释放，避免把图内部状态暴露给调用方。
+ *
+ * @param node 底层消费者节点
+ * @author lignting
+ * @since 0.0.1
+ */
+class ValueConsumer<T : Any> internal constructor(
+    private val node: ValueConsumerNode<T>,
+) : Disposable {
+
+    /** 停止订阅，并丢弃尚未执行的写入。 */
+    override fun dispose() {
+        node.dispose()
+    }
+}
