@@ -150,11 +150,11 @@ class EffectTest {
     }
 
     @Test
-    fun `disposed effect is removed from pendingEffects`() {
+    fun `disposed effect is removed from pendingTasks`() {
         val count = signal(0)
         val e = effect { count.value }
-        count.value = 1 // 将 effect 加入 pendingEffects
-        e.dispose() // dispose 应从 pendingEffects 中移除
+        count.value = 1 // 将 effect 加入 pendingTasks
+        e.dispose() // dispose 应从 pendingTasks 中移除
         // 不应崩溃，e 已不在 pending set 中
     }
 
@@ -227,7 +227,7 @@ class EffectTest {
 
     @Test
     fun `effect exception during initial execution is caught`() {
-        // 初始执行异常在 effect() 创建时抛出，但 exception 被 flushEffects 的 try-catch 吞掉
+        // 初始执行异常在 effect() 创建时被捕获并记日志，调用方仍能拿到句柄
         // 验证后续代码仍正常执行
         try {
             effect { throw RuntimeException("init error") }

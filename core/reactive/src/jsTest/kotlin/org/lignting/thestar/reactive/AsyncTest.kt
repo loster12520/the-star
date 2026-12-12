@@ -187,7 +187,7 @@ class AsyncTest {
         val e = effect { count.value; effectRuns++ }
         assertEquals(1, effectRuns)
 
-        count.value = 1 // effect 被加入 pendingEffects
+        count.value = 1 // effect 被加入 pendingTasks
         e.dispose() // 在微任务执行前 dispose
 
         runCurrent()

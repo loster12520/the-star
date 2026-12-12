@@ -14,7 +14,8 @@ import kotlin.test.assertTrue
  * 覆盖范围：
  * - 同一个消费者类型承载「切类名」与「写变量」两种假消费者
  * - 初始同步执行、微任务批量合并、显式订阅边界
- * - 释放语义、常量实现、重复订阅、执行异常后的订阅存活
+ * - 输出未变化时跳过写入、写回订阅源的自反馈保护
+ * - 释放语义（含幂等）、常量实现、重复订阅、执行异常后的订阅存活
  */
 class ValueConsumerTest {
 
@@ -132,6 +133,65 @@ class ValueConsumerTest {
     // ========================================================================
     // 常量、释放与异常
     // ========================================================================
+
+    @Test
+    fun `identical output is not written twice`() = runTest {
+        resetSchedulerScope(this)
+        val size = signal(Size.SMALL)
+        val writes = mutableListOf<String>()
+        val consumer = consume(
+            sources = listOf(size),
+            compute = { "size-small" },
+            write = { writes.add(it) },
+        )
+
+        assertEquals(listOf("size-small"), writes)
+
+        size.value = Size.LARGE
+        runCurrent()
+
+        assertEquals(listOf("size-small"), writes)
+        consumer.dispose()
+    }
+
+    @Test
+    fun `writing back to a subscribed source does not loop`() = runTest {
+        resetSchedulerScope(this)
+        val width = signal(1)
+        var writes = 0
+        val consumer = consume(
+            sources = listOf(width),
+            compute = { width.value + 1 },
+            write = { value ->
+                writes++
+                width.value = value
+            },
+        )
+
+        runCurrent()
+
+        assertEquals(1, writes)
+        consumer.dispose()
+    }
+
+    @Test
+    fun `dispose is idempotent`() = runTest {
+        resetSchedulerScope(this)
+        val width = signal(1)
+        val writes = mutableListOf<String>()
+        val consumer = consume(
+            sources = listOf(width),
+            compute = { "${width.value}px" },
+            write = { writes.add(it) },
+        )
+
+        consumer.dispose()
+        consumer.dispose()
+        width.value = 2
+        runCurrent()
+
+        assertEquals(listOf("1px"), writes)
+    }
 
     @Test
     fun `constant-only sources write once and never reschedule`() = runTest {

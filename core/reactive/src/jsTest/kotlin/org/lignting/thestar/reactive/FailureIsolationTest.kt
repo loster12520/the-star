@@ -2,6 +2,7 @@ package org.lignting.thestar.reactive
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -15,7 +16,8 @@ import kotlin.test.assertTrue
  *
  * 覆盖范围：
  * - 单个下游的重算异常不阻断兄弟节点的脏标记
- * - 调度作用域不可用时 `scheduled` 复位，后续写入仍能调度
+ * - 重算失败后下一次写入能重新触发重算，下游不会永久停在旧值
+ * - 调度作用域不可用（预取消 / 分发前取消）时 `scheduled` 复位，后续写入仍能调度
  */
 class FailureIsolationTest {
 
@@ -45,6 +47,63 @@ class FailureIsolationTest {
     }
 
     // ========================================================================
+    // 失败后的重试
+    // ========================================================================
+
+    @Test
+    fun `eager memo retries on the next write after a failed recompute`() = runTest {
+        resetSchedulerScope(this)
+        val source = signal(1)
+        var shouldFail = false
+        val derived = memo(eager = true) {
+            if (shouldFail) throw IllegalStateException("boom")
+            source.value * 10
+        }
+        var seen = -1
+        val stop = effect { seen = derived.value }
+        assertEquals(10, seen)
+
+        shouldFail = true
+        assertFailsWith<IllegalStateException> { source.value = 2 }
+
+        shouldFail = false
+        source.value = 3
+        runCurrent()
+
+        assertEquals(30, seen)
+        stop.dispose()
+        derived.dispose()
+        source.dispose()
+    }
+
+    @Test
+    fun `lazy memo retries on the next write after a failed read`() = runTest {
+        resetSchedulerScope(this)
+        val source = signal(1)
+        var shouldFail = false
+        val derived = memo {
+            if (shouldFail) throw IllegalStateException("boom")
+            source.value * 10
+        }
+        var seen = -1
+        val stop = effect { seen = derived.value }
+        assertEquals(10, seen)
+
+        shouldFail = true
+        source.value = 2
+        runCurrent()
+
+        shouldFail = false
+        source.value = 3
+        runCurrent()
+
+        assertEquals(30, seen)
+        stop.dispose()
+        derived.dispose()
+        source.dispose()
+    }
+
+    // ========================================================================
     // 调度恢复
     // ========================================================================
 
@@ -65,7 +124,35 @@ class FailureIsolationTest {
         assertFalse(TrackingContext.scheduled)
 
         // 换回可用作用域后，后续写入仍能调度
-        schedulerScope = this
+        resetSchedulerScope(this)
+        count.value = 2
+        runCurrent()
+        assertEquals(2, runs)
+
+        handle.dispose()
+        count.dispose()
+    }
+
+    @Test
+    fun `scheduled flag is reset when the scope is cancelled before dispatch`() = runTest {
+        val parent = Job()
+        val scope = CoroutineScope(parent + StandardTestDispatcher(testScheduler))
+        resetSchedulerScope(scope)
+        val count = signal(0)
+        var runs = 0
+        val handle = effect {
+            count.value
+            runs++
+        }
+        assertEquals(1, runs)
+
+        // 写入后任务已排队但协程体还没执行，此时取消父作用域
+        count.value = 1
+        parent.cancel()
+        runCurrent()
+        assertFalse(TrackingContext.scheduled)
+
+        resetSchedulerScope(this)
         count.value = 2
         runCurrent()
         assertEquals(2, runs)
