@@ -100,6 +100,30 @@ internal interface PendingTask {
 }
 
 /**
+ * 逐个通知下游观察者，并隔离单个观察者抛出的异常。
+ *
+ * 关键设计点：一个下游失败不能让其余下游漏掉脏标记，否则图会长期不一致；
+ * 这里先跑完全部观察者，再把首个异常（其余作为 suppressed）交给调用方决定如何收口。
+ *
+ * @param observers 下游观察者快照
+ * @return 首个异常；全部成功时为 null
+ * @author lignting
+ * @since 0.0.1
+ */
+internal fun notifyObservers(observers: List<ObserverNode>): Throwable? {
+    var failure: Throwable? = null
+    for (observer in observers) {
+        try {
+            observer.markDirty()
+        } catch (e: Throwable) {
+            logger.error(e) { "Error while propagating dirty state to observer" }
+            if (failure == null) failure = e else failure.addSuppressed(e)
+        }
+    }
+    return failure
+}
+
+/**
  * 响应式图中所有可以接收脏标记的节点。
  *
  * 该接口只描述“被标记为过期”这一最小能力，读写语义分别由[ObservedNode]和[WritableNode]补充。
@@ -164,16 +188,16 @@ internal interface ObservedNode<T> : ReactiveNode {
     /**
      * 标记节点为脏，并把脏标记传播给所有下游观察者。
      *
-     * 关键设计点：先置 [dirty] 再传播，重复标记会提前返回，
-     * 因此脏标记传播本身是环安全的，不需要额外的访问集合。
+     * 关键设计点：
+     * - 先置 [dirty] 再传播，重复标记会提前返回，因此传播本身是环安全的
+     * - 单个下游抛异常不会中断传播：先把其余观察者标记完，最后重抛首个异常；
+     *   否则一个 eager 派生值失败会让后面的兄弟节点永久漏标
      */
     override fun markDirty() {
         if (dirty) return
         dirty = true
 
-        for (observer in observers.toList()) {
-            observer.markDirty()
-        }
+        notifyObservers(observers.toList())?.let { throw it }
     }
 
     /**
@@ -232,10 +256,10 @@ internal interface WritableNode<T> : ObservedNode<T> {
         if (value == newValue) return false
         value = newValue
 
-        for (observer in observers.toList()) {
-            observer.markDirty()
-        }
+        // 先通知完所有下游并对失败兜底，再统一调度；异常在调度之后才抛给写入方
+        val failure = notifyObservers(observers.toList())
         scheduleFlush()
+        failure?.let { throw it }
         return true
     }
 }
@@ -397,17 +421,15 @@ internal class MemoNode<T>(
     override fun markDirty() {
         if (dirty) return
         if (eager && initialized) {
-            try {
-                val unchanged = recompute()
-                if (!unchanged) {
-                    for (observer in observers.toList()) {
-                        observer.markDirty()
-                    }
-                }
+            val unchanged = try {
+                recompute()
             } catch (e: Throwable) {
                 // 重算失败时保持脏状态，解除循环 / 修复上游后仍可重试
                 dirty = true
                 throw e
+            }
+            if (!unchanged) {
+                notifyObservers(observers.toList())?.let { throw it }
             }
         } else {
             super.markDirty()

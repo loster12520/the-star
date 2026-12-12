@@ -49,6 +49,8 @@ internal fun resetSchedulerScope(scope: CoroutineScope) {
  * - batch 深度大于 0 时直接返回，把 flush 推迟到最外层 batch 结束
  * - [TrackingContext.scheduled] 防止同一轮重复提交协程任务
  * - 没有待执行任务时不创建协程，避免空转
+ * - 作用域已取消或启动失败时复位[scheduled]：协程体不会执行，
+ *   不复位会让后续写入永远无法再调度
  *
  * @author lignting
  * @since 0.0.1
@@ -62,8 +64,17 @@ internal fun scheduleFlush() {
         return
 
     TrackingContext.scheduled = true
-    schedulerScope.launch {
-        flushEffects()
+    try {
+        val job = schedulerScope.launch {
+            flushEffects()
+        }
+        if (job.isCancelled) {
+            // 作用域已取消时 launch 返回一个已取消的任务，协程体不会执行
+            TrackingContext.scheduled = false
+        }
+    } catch (e: Throwable) {
+        TrackingContext.scheduled = false
+        logger.error(e) { "Error while scheduling flush" }
     }
 }
 
