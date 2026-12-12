@@ -26,11 +26,11 @@ internal var schedulerScope: CoroutineScope = CoroutineScope(Dispatchers.Main)
  * @Test
  * fun test() = runTest {
  *     resetSchedulerScope(this)  // this 即 TestScope
- *     // ... 测试逻辑，runCurrent() 将正确驱动 effect flush
+ *     // ... 测试逻辑，runCurrent() 将正确驱动 flush
  * }
  * ```
  *
- * @param scope 用于执行 effect flush 的协程作用域
+ * @param scope 用于执行 flush 的协程作用域
  * @author lignting
  * @since 0.0.1
  */
@@ -39,6 +39,7 @@ internal fun resetSchedulerScope(scope: CoroutineScope) {
     // 重置全局状态，防止前一个测试留下的脏状态污染当前测试
     TrackingContext.scheduled = false
     TrackingContext.batchDepth = 0
+    TrackingContext.flushToken = null
     TrackingContext.pendingTasks.clear()
 }
 
@@ -49,8 +50,8 @@ internal fun resetSchedulerScope(scope: CoroutineScope) {
  * - batch 深度大于 0 时直接返回，把 flush 推迟到最外层 batch 结束
  * - [TrackingContext.scheduled] 防止同一轮重复提交协程任务
  * - 没有待执行任务时不创建协程，避免空转
- * - 作用域已取消或启动失败时复位[scheduled]：协程体不会执行，
- *   不复位会让后续写入永远无法再调度
+ * - 协程体没有机会执行时（作用域已取消 / 分发失败）复位[TrackingContext.scheduled]，
+ *   否则后续写入会被永久短路；启动本身失败属于环境错误，复位后原样抛出，保持可观测
  *
  * @author lignting
  * @since 0.0.1
@@ -64,17 +65,30 @@ internal fun scheduleFlush() {
         return
 
     TrackingContext.scheduled = true
-    try {
-        val job = schedulerScope.launch {
-            flushEffects()
-        }
-        if (job.isCancelled) {
-            // 作用域已取消时 launch 返回一个已取消的任务，协程体不会执行
-            TrackingContext.scheduled = false
+    val token = Any()
+    TrackingContext.flushToken = token
+    var entered = false
+    val job = try {
+        schedulerScope.launch {
+            entered = true
+            flushTasks()
         }
     } catch (e: Throwable) {
         TrackingContext.scheduled = false
-        logger.error(e) { "Error while scheduling flush" }
+        throw e
+    }
+
+    // 作用域预取消时 launch 当场返回已取消任务，此时完成回调可能晚一拍，直接检查一次
+    if (job.isCancelled) {
+        TrackingContext.scheduled = false
+    }
+
+    // 正常完成时 flushTasks 已在入口复位，这里只兜住「协程体一次都没跑」的情况；
+    // token 保证旧任务的迟到回调不会清掉新一轮调度
+    job.invokeOnCompletion {
+        if (!entered && TrackingContext.flushToken === token) {
+            TrackingContext.scheduled = false
+        }
     }
 }
 
@@ -88,7 +102,7 @@ internal fun scheduleFlush() {
  * @author lignting
  * @since 0.0.1
  */
-private fun flushEffects() {
+private fun flushTasks() {
     TrackingContext.scheduled = false
 
     // 快照并清空（执行期间可能有新任务加入）
