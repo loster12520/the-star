@@ -63,12 +63,14 @@ fun effect(callback: () -> Unit): Effect {
  *
  * 关键设计点：
  * - 依赖只来自 [sources]：计算过程不会建立隐式依赖，读到未列出的值不会触发重算
+ * - 只有 [Signal] / [Memo] 这类可观察值会被订阅；常量与自定义[Value]实现只作为计算输入
  * - 创建时同步执行一次，保证调用方绑定后立即可见；之后由调度器在微任务中批量执行
- * - 一批上游写入只产生一次下游写入；初始执行异常会向调用方抛出，此时不留下任何订阅
+ * - 一批上游写入只产生一次下游写入；输出与上次成功写入相同时跳过写入
+ * - 初始执行异常会向调用方抛出，此时不留下任何订阅
  *
  * @param sources 需要订阅的值，可混入常量实现（常量没有节点，不参与订阅）
  * @param compute 把当前值换算成一次写入所需的数据
- * @param write 实际写入动作，由宿主注入
+ * @param write 实际写入动作，由宿主注入；不要写回 [sources] 里的订阅源，否则会形成自反馈
  * @return 用于停止订阅的消费者句柄
  * @see ValueConsumer
  * @author lignting
@@ -80,6 +82,7 @@ fun <T : Any> consume(
     write: (T) -> Unit,
 ): ValueConsumer<T> {
     val node = ValueConsumerNode(compute, write)
+    // 先执行再订阅：初始 compute/write 失败时不会留下半挂的订阅
     node.execute()
     node.subscribe(sources)
     return ValueConsumer(node)

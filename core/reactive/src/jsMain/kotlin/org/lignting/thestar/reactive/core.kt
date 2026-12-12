@@ -52,14 +52,26 @@ internal object TrackingContext {
     val pendingTasks: MutableSet<PendingTask> = mutableSetOf()
 
     /**
-     * 是否有effectNode正在执行。
+     * 是否已经提交了一次 flush 微任务。
      *
-     * 避免多个effect串行执行，导致重复调度。
+     * 用来防止同一轮重复提交：置位后由[flushEffects]复位；
+     * 作用域不可用导致协程体没有执行时，由[scheduleFlush]负责复位。
      *
      * @author lignting
      * @since 0.0.1
      */
     var scheduled: Boolean = false
+
+    /**
+     * 最近一次提交的 flush 标记。
+     *
+     * 每次[scheduleFlush]写入一个新 token；协程完成回调只有在它仍是最新一次时才允许复位
+     * [scheduled]，避免已取消任务的迟到回调清掉新一轮调度。
+     *
+     * @author lignting
+     * @since 0.0.1
+     */
+    var flushToken: Any? = null
 }
 
 /**
@@ -102,21 +114,25 @@ internal interface PendingTask {
 /**
  * 逐个通知下游观察者，并隔离单个观察者抛出的异常。
  *
- * 关键设计点：一个下游失败不能让其余下游漏掉脏标记，否则图会长期不一致；
- * 这里先跑完全部观察者，再把首个异常（其余作为 suppressed）交给调用方决定如何收口。
+ * 关键设计点：
+ * - 一个下游失败不能让其余下游漏掉脏标记，否则图会长期不一致
+ * - 这里只收集、不记录：首个异常会由调用方原样重抛，若每层都记日志，
+ *   深链里同一次失败会被记录 O(深度) 次；其余异常作为 suppressed 保留
+ * - 观察者集合为空时直接返回，避免裸信号写入路径的空快照分配
  *
- * @param observers 下游观察者快照
+ * @param observers 下游观察者集合，内部按快照遍历
  * @return 首个异常；全部成功时为 null
  * @author lignting
  * @since 0.0.1
  */
-internal fun notifyObservers(observers: List<ObserverNode>): Throwable? {
+internal fun notifyObservers(observers: Collection<ObserverNode>): Throwable? {
+    if (observers.isEmpty()) return null
+
     var failure: Throwable? = null
-    for (observer in observers) {
+    for (observer in observers.toList()) {
         try {
             observer.markDirty()
         } catch (e: Throwable) {
-            logger.error(e) { "Error while propagating dirty state to observer" }
             if (failure == null) failure = e else failure.addSuppressed(e)
         }
     }
@@ -163,12 +179,18 @@ internal interface ObservedNode<T> : ReactiveNode {
     /** 节点是否正在执行计算，用于识别读取路径上的循环依赖。 */
     var computing: Boolean
 
+    /** 下游是否已经收到当前这轮脏标记；为 false 时下一次标记会重新传播（重算失败后的重试依赖它）。 */
+    var propagated: Boolean
+
+    /** 是否正在向下游传播脏标记；传播中再次被标记说明图里成环，直接返回以保证环安全。 */
+    var propagating: Boolean
+
     /**
      * 读取当前值，并把 [TrackingContext.currentObserver] 登记为观察者。
      *
      * 关键设计点：
      * - 读取前先用 [ensureNotComputing] 拦截计算中的重入读取，避免无限递归
-     * - 读取成功后同时更新双方的依赖集合，保证 [markDirty] 能顺图传播
+     * - 读取成功后通过 [ObserverNode.subscribe] 双向登记依赖，保证 [markDirty] 能顺图传播
      *
      * @return 节点当前值
      * @throws UninitializedException 节点尚未完成初始化
@@ -179,8 +201,7 @@ internal interface ObservedNode<T> : ReactiveNode {
 
         val observer = TrackingContext.currentObserver
         if (observer != null) {
-            observers.add(observer)
-            observer.addSource(this)
+            observer.subscribe(this)
         }
         return value ?: throw this::class.uninitializedException()
     }
@@ -189,15 +210,20 @@ internal interface ObservedNode<T> : ReactiveNode {
      * 标记节点为脏，并把脏标记传播给所有下游观察者。
      *
      * 关键设计点：
-     * - 先置 [dirty] 再传播，重复标记会提前返回，因此传播本身是环安全的
-     * - 单个下游抛异常不会中断传播：先把其余观察者标记完，最后重抛首个异常；
-     *   否则一个 eager 派生值失败会让后面的兄弟节点永久漏标
+     * - 已脏且下游收到过通知时提前返回；[propagating] 保证传播中成环时不会无限递归
+     * - 上一次重算失败（[propagated] 为 false）时仍会重新传播，让失败节点有机会恢复
+     * - 单个下游抛异常不会中断传播：先把其余观察者标记完，最后重抛首个异常
      */
     override fun markDirty() {
-        if (dirty) return
+        if (dirty && (propagated || propagating)) return
         dirty = true
+        propagated = false
 
-        notifyObservers(observers.toList())?.let { throw it }
+        propagating = true
+        val failure = notifyObservers(observers)
+        propagating = false
+        propagated = failure == null
+        failure?.let { throw it }
     }
 
     /**
@@ -247,7 +273,8 @@ internal interface WritableNode<T> : ObservedNode<T> {
      *
      * 关键设计点：
      * - 先做结构相等判断，相同值不触发任何传播
-     * - 值变化后先标记直接观察者，再调度 effect flush
+     * - 值变化后先通知全部直接观察者并隔离单个失败，再调度 flush；
+     *   首个异常在调度之后才抛给写入方，保证兄弟节点与调度都不会被跳过
      *
      * @param newValue 新值
      * @return 是否真的发生了变化
@@ -257,7 +284,7 @@ internal interface WritableNode<T> : ObservedNode<T> {
         value = newValue
 
         // 先通知完所有下游并对失败兜底，再统一调度；异常在调度之后才抛给写入方
-        val failure = notifyObservers(observers.toList())
+        val failure = notifyObservers(observers)
         scheduleFlush()
         failure?.let { throw it }
         return true
@@ -284,6 +311,19 @@ internal interface ObserverNode : ReactiveNode {
      */
     fun addSource(source: ObservedNode<*>) {
         sources.add(source)
+    }
+
+    /**
+     * 双向建立依赖：自己记下上游，同时把当前观察者挂到上游的观察者集合上。
+     *
+     * 关键设计点：读取路径与显式订阅共用这一处实现，避免两套登记逻辑走偏；
+     * 两侧都是 Set，重复订阅天然去重。
+     *
+     * @param source 需要订阅的上游节点
+     */
+    fun subscribe(source: ObservedNode<*>) {
+        addSource(source)
+        source.observers.add(this)
     }
 
     /**
@@ -349,6 +389,12 @@ internal abstract class BasicObservedNode<T> : ObservedNode<T> {
 
     /** 当前节点是否正在执行[ObservedNode.compute]，用于循环依赖检测。 */
     override var computing: Boolean = false
+
+    /** 下游是否已经收到当前这轮脏标记；初始无待传播状态，视为已通知。 */
+    override var propagated: Boolean = true
+
+    /** 是否正在向下游传播脏标记；用于传播成环时提前返回。 */
+    override var propagating: Boolean = false
 }
 
 /**
@@ -416,21 +462,30 @@ internal class MemoNode<T>(
      *
      * 关键设计点：
      * - eager 且已初始化时同步重算，值没变就不再向下游传播
-     * - 重算抛异常时保持[ObservedNode.dirty]，解除循环后可重试
+     * - 重算抛异常时保持[ObservedNode.dirty]并清掉[ObservedNode.propagated]，
+     *   下一次上游写入会重新触发重算，避免失败节点把整棵子树永久晾在旧值
      * - 重算成功后若值有变化，下游通知同样隔离单个失败
      */
     override fun markDirty() {
-        if (dirty) return
+        if (dirty && (propagated || propagating)) return
         if (eager && initialized) {
             val unchanged = try {
                 recompute()
             } catch (e: Throwable) {
-                // 重算失败时保持脏状态，解除循环 / 修复上游后仍可重试
+                // 保持脏并把「已通知」清掉：修复上游后再写入即可重试
                 dirty = true
+                propagated = false
                 throw e
             }
             if (!unchanged) {
-                notifyObservers(observers.toList())?.let { throw it }
+                propagated = false
+                propagating = true
+                val failure = notifyObservers(observers)
+                propagating = false
+                propagated = failure == null
+                failure?.let { throw it }
+            } else {
+                propagated = true
             }
         } else {
             super.markDirty()
@@ -441,13 +496,19 @@ internal class MemoNode<T>(
      * 读取缓存值；未初始化或已过期时先重算。
      *
      * 关键设计点：实际读取交给[ObservedNode.read]，由它在返回前再次校验计算状态
-     * 并登记当前观察者。
+     * 并登记当前观察者；重算失败时清掉[ObservedNode.propagated]，
+     * 让下一次上游写入能重新传播，而不是让下游一直等不到通知。
      *
      * @return 当前派生值
      */
     override fun read(): T {
         if (dirty || !initialized) {
-            recompute()
+            try {
+                recompute()
+            } catch (e: Throwable) {
+                propagated = false
+                throw e
+            }
         }
         return super.read()
     }
@@ -473,6 +534,7 @@ internal class MemoNode<T>(
                 }.also {
                     initialized = true
                     dirty = false
+                    propagated = true
                 }
             }
         }
@@ -489,7 +551,7 @@ internal class MemoNode<T>(
 /**
  * 副作用节点，只订阅上游而不被下游订阅。
  *
- * 脏标记时进入[TrackingContext.pendingEffects]，由调度器在微任务中批量执行。
+ * 脏标记时进入[TrackingContext.pendingTasks]，由调度器在微任务中批量执行。
  *
  * @param callback 副作用逻辑，内部读取的响应式值会被自动追踪
  * @author lignting
@@ -560,14 +622,29 @@ internal class ValueConsumerNode<T : Any>(
     /** 是否已释放；释放后不再响应脏标记与调度。 */
     private var disposed: Boolean = false
 
+    /** 是否正在执行计算与写入；用于识别写入回写订阅源造成的自反馈。 */
+    private var executing: Boolean = false
+
+    /** 上一次成功写入的结果，用于跳过输出未变化的重复写入。 */
+    private var lastValue: T? = null
+
+    /** [lastValue] 是否有效；首次执行时即使结果与默认值相同也必须写入。 */
+    private var hasValue: Boolean = false
+
     /**
      * 标记脏并进入待执行集合。
      *
-     * 关键设计点：待执行集合是 Set，同一批次内多次标记只会留下一个任务，
-     * 因此一批上游写入只产生一次下游写入。
+     * 关键设计点：
+     * - 待执行集合是 Set，同一批次内多次标记只会留下一个任务，因此一批上游写入只产生一次下游写入
+     * - 执行期间再次被标记说明写入回调改了本消费者订阅的源；忽略这次自反馈并告警，
+     *   否则会在微任务队列里无限循环
      */
     override fun markDirty() {
         if (disposed) return
+        if (executing) {
+            logger.warn { "ValueConsumer write mutated its own source; self-feedback ignored" }
+            return
+        }
         TrackingContext.pendingTasks.add(this)
         scheduleFlush()
     }
@@ -575,28 +652,39 @@ internal class ValueConsumerNode<T : Any>(
     /**
      * 执行一次「计算 + 写入」。
      *
-     * 关键设计点：计算在非追踪上下文中执行，读到未列在订阅表里的值不会变成依赖。
+     * 关键设计点：
+     * - 计算在非追踪上下文中执行，读到未列在订阅表里的值不会变成依赖
+     * - 输出与上次成功写入相同时跳过写入，避免「输入变但结果没变」时的冗余宿主写
+     * - 写入失败时不更新缓存，下一次触发仍会重试同一个结果
      */
     override fun execute() {
-        if (disposed) return
-        val next = emptyObserver.changeCurrentObserver(compute)
-        write(next)
+        if (disposed || executing) return
+        executing = true
+        try {
+            val next = emptyObserver.changeCurrentObserver(compute)
+            if (hasValue && lastValue == next) return
+            write(next)
+            lastValue = next
+            hasValue = true
+        } finally {
+            executing = false
+        }
     }
 
     /**
      * 订阅一组值。
      *
-     * 关键设计点：只有可观察的实现带节点，常量实现没有节点、直接跳过；
-     * 重复传入同一个值只会挂一次观察者。
+     * 关键设计点：
+     * - 只有 `Signal` / `Memo` 这类可观察实现带节点，常量实现没有节点、直接跳过；
+     *   自定义 [Value] 实现不会被订阅，需要响应变化时请用 signal/memo 包装
+     * - 重复传入同一个值只会挂一次观察者
      *
      * @param values 需要订阅的值
      */
     fun subscribe(values: List<Value<*>>) {
         for (value in values) {
             if (value !is Basic<*>) continue
-            val node = value.basicNode
-            addSource(node)
-            node.observers.add(this)
+            subscribe(value.basicNode)
         }
     }
 
