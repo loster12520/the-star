@@ -17,18 +17,37 @@ interface Disposable {
 }
 
 /**
- * 只读响应式值的公共门面。
+ * 可读取的值。
  *
- * 关键设计点：把 Kotlin 属性委托协议与底层节点解耦，调用方既可以写 `value`，
- * 也可以通过 `by` 当作普通属性读取。
+ * 它是「常量值类型」与「响应式值」的共同抽象：样式等上层模块可以用同一类型的属性
+ * 同时接受编译期常量与运行期信号，再按静态类型分流。
+ *
+ * 关键设计点：
+ * - 协变声明：`Value<String>` 可以作为 `Value<Any>` 传给只读消费者
+ * - 只承诺「能读到当前值」；依赖追踪、释放等能力由具体实现补充
  *
  * @author lignting
  * @since 0.0.1
  */
-internal interface Observables<T : Any> : Disposable {
+interface Value<out T : Any> {
+
+    /** 当前值；响应式实现会在计算过程中读取时自动登记依赖。 */
+    val value: T
+}
+
+/**
+ * 只读响应式值的公共门面。
+ *
+ * 关键设计点：把 Kotlin 属性委托协议与底层节点解耦，调用方既可以写 `value`，
+ * 也可以通过 `by` 当作普通属性读取；同时作为[Value]的实现接入统一的值抽象。
+ *
+ * @author lignting
+ * @since 0.0.1
+ */
+internal interface Observables<T : Any> : Value<T>, Disposable {
 
     /** 当前值；在[MemoNode]/[EffectNode]的计算过程中读取会自动登记依赖。 */
-    val value: T
+    override val value: T
 
     /**
      * 属性委托的读取入口，等价于直接访问[value]。
