@@ -79,8 +79,8 @@
 |---|---|
 | `@since` | 0.0.1 |
 
-> [effect](index.md#f-effect) 的首轮执行异常、[flushEffects](scheduler.md#f-flusheffects)
-> 里单个 effect 的异常，都只在这里记日志，不会抛给调用方。
+> [effect](index.md#f-effect) 的首轮执行异常、[flushTasks](scheduler.md#f-flushtasks)
+> 里单个任务的异常，都只在这里记日志，不会抛给调用方。
 
 ---
 

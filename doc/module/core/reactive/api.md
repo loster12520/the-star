@@ -49,7 +49,7 @@
 |---|---|---|---|
 | `schedulerScope` | 执行 flush 的协程作用域，默认 `Dispatchers.Main`。 | 无需设置；测试里换成 `TestScope` | [→](api/scheduler.md#p-schedulerscope) |
 | `scheduleFlush()` | 按需提交一次 flush，batch 未结束或已排队时直接返回。 | 由写入路径内部调用 | [→](api/scheduler.md#f-scheduleflush) |
-| `flushEffects()` | 实际执行积压的任务，逐个隔离异常。 | 由 `scheduleFlush` 在微任务里调用 | [→](api/scheduler.md#f-flusheffects) |
+| `flushTasks()` | 实际执行积压的任务，逐个隔离异常。 | 由 `scheduleFlush` 在微任务里调用 | [→](api/scheduler.md#f-flushtasks) |
 | `resetSchedulerScope(scope)` | 替换调度作用域并重置全局状态，**仅供测试**。 | `resetSchedulerScope(this)` | [→](api/scheduler.md#f-resetschedulerscope) |
 
 > 这四个都是 `internal`。应用代码不需要直接调用调度器。

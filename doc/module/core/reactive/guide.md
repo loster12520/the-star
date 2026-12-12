@@ -165,8 +165,8 @@ val host = document.getElementById("box") as HTMLElement
 
 val binding = consume(
     sources = listOf(width, visible),
-    compute = { if (visible.value) mapOf("--w" to "${width.value}px") else emptyMap() },
-    write = { vars -> vars.forEach { (name, value) -> host.style.setProperty(name, value) } },
+    compute = { if (visible.value) "${width.value}px" else "0" },
+    write = { value -> host.style.setProperty("--w", value) },
 )
 // 创建时同步写入一次；之后改 width / visible，微任务里再写一次
 
@@ -181,7 +181,10 @@ binding.dispose()   // 停止订阅
 | 适合 | 组件内自闭环的副作用 | 把结果交给宿主（DOM、样式、埋点） |
 
 - 常量也能放进 `sources`：它没有节点，不参与订阅，只作为计算输入。
+- 只有 `Signal` / `Memo` 会被订阅；自定义 `Value` 实现只当作常量，需要响应变化时用 signal/memo 包装。
 - `compute` 里读到的值如果不在 `sources` 里，**不会**触发重算——这是显式订阅的代价，也是它的确定性。
+- `compute` 结果与上次成功写入相同时不会调用 `write`，所以 `compute` 要保持纯函数。
+- **不要**在 `write` 里写回 `sources` 里的订阅源：自反馈会被忽略并打印一条 warn，否则微任务队列会无限循环。
 
 ## 8. 生命周期：记得释放
 
@@ -246,6 +249,7 @@ class CounterTest {
 8. **不要用 `Signal(...)` 或 `computed`**：前者是 `internal` 构造器，后者根本不存在。仓库里的 `example/clock` 已按当前 API 修正，可以直接照着抄。
 9. **`consume` 的 `sources` 是唯一触发源**：`compute` 里顺手读的 signal 不会订阅，漏写就会「改了不更新」；常量放进去只是为了计算时能读到。
 10. **`consume` 初始计算失败会直接抛出来**，且不会留下订阅；`effect` 的初始异常则是记日志后吞掉。两者语义不同，别混着用。
+11. **`write` 不要写回自己的订阅源**：会形成自反馈，被忽略并告警；确实需要双向绑定请拆成两个方向或显式判断等值。
 
 ## 11. 下一步
 

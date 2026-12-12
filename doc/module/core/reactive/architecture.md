@@ -135,16 +135,21 @@ classDiagram
 
 ```kotlin
 override fun markDirty() {
-    if (dirty) return                    // 已经脏了，说明这条路径的下游早就被通知过
-    dirty = true                         // 先置位，再传播
-    notifyObservers(observers.toList())  // 跑完全部下游，最后抛首个异常
-        ?.let { throw it }
+    if (dirty && (propagated || propagating)) return  // 已通知过 / 正在传播，直接返回
+    dirty = true
+    propagated = false
+    propagating = true
+    val failure = notifyObservers(observers)
+    propagating = false
+    propagated = failure == null   // 有失败就保留「未通知」，下一次写入会重试
+    failure?.let { throw it }
 }
 ```
 
-- `dirty` 充当访问标记：菱形依赖里 D 只会被第一个到达的路径标记一次，第二条路径在入口就 return。
-- **环安全来自同一个判断**：环回自身时 `dirty` 必为 true，直接返回，不需要额外的 visited 集合。
-- **单点失败不阻断传播**：`notifyObservers` 收集每个下游的异常，先跑完剩余观察者，再把首个异常抛给调用方（其余作为 suppressed）。否则一个 eager 派生值重算失败，会让排在它后面的兄弟节点永久漏标。
+- 三个布尔位分工：`dirty` 表示值已过期，`propagated` 表示「本轮脏状态已通知到下游」，`propagating` 表示「正在通知」。
+- **环安全**：传播中再次被标记时 `propagating` 直接返回；菱形依赖里第二条路径命中 `propagated` 也返回，不需要额外的 visited 集合。
+- **失败不永久静默**：通知失败或重算失败时把 `propagated` 置回 false，下一次上游写入会重新传播；否则失败节点会把整棵子树晾在旧值。
+- **单点失败不阻断传播**：`notifyObservers` 收集每个下游的异常，先跑完剩余观察者，再把首个异常抛给调用方（其余作为 suppressed）。日志不在这一层记录——异常会被调用方原样重抛，逐层记日志会让深链产生 O(深度) 条重复堆栈。
 - `EffectNode` 覆写了这个语义：它不置 `dirty`，而是把自己塞进 `TrackingContext.pendingTasks` 并请求调度——「标记」与「执行」在这里第一次分离。
 
 **边界与失败路径。**
@@ -194,16 +199,24 @@ fun <R> compute(callback: () -> R): R {
 
 ```kotlin
 override fun markDirty() {
-    if (dirty) return
+    if (dirty && (propagated || propagating)) return
     if (eager && initialized) {
         val unchanged = try {
             recompute()
         } catch (e: Throwable) {
-            dirty = true      // 保持脏，修好上游还能重试
+            dirty = true          // 保持脏，修好上游还能重试
+            propagated = false    // 让下一次写入重新触发重算与传播
             throw e
         }
         if (!unchanged) {
-            notifyObservers(observers.toList())?.let { throw it }
+            propagated = false
+            propagating = true
+            val failure = notifyObservers(observers)
+            propagating = false
+            propagated = failure == null
+            failure?.let { throw it }
+        } else {
+            propagated = true
         }
     } else {
         super.markDirty()
@@ -214,6 +227,7 @@ override fun markDirty() {
 - 值没变：不向下游传播，脏标记链在这里断开。
 - 值变了：继续传播，下游照常处理；下游通知同样隔离单个失败。
 - 注意 eager 分支**没有先置 `dirty`**：它选择立即算出结果而不是标记过期，所以不存在「先脏再算」的中间态。
+- 重算失败时保留 `dirty` 并清掉 `propagated`，下一次上游写入会重新尝试——失败节点的下游不会永远停在旧值。
 
 **边界与失败路径。**
 
@@ -268,15 +282,16 @@ sequenceDiagram
         T-->>E: 直接返回
     else 可以调度
         T->>T: scheduled = true
-        T->>SC: launch { flushEffects() }
+        T->>SC: launch { flushTasks() }
         SC-->>E: 微任务：execute()
     end
 ```
 
 - 三个短路条件对应三种「不用重复调度」的情形：还在 batch 里、已经有 flush 排队、根本没有积压。少任何一个都会浪费协程或丢调度。
-- `flushEffects` 先 `scheduled = false` 再快照清空：执行期间新产生的任务进入下一轮，不会在本轮被重复执行。
+- `flushTasks` 先 `scheduled = false` 再快照清空：执行期间新产生的任务进入下一轮，不会在本轮被重复执行。
 - 单个任务抛异常只记日志，不中断同批其他任务——副作用与写入互不牵连。
-- 作用域不可用（已取消）时 `launch` 返回一个不会执行的任务体，`scheduled` 必须复位，否则后续写入全部短路、永远等不到 flush。
+- 作用域不可用（已取消）时 `launch` 返回一个不会执行的任务体，`scheduled` 必须复位，否则后续写入全部短路、永远等不到 flush。复位分两条路：launch 当场返回已取消任务时直接检查 `isCancelled`；取消/分发失败发生在协作阶段时由 `invokeOnCompletion` 兜底。每次调度带一个 token，旧任务的迟到回调不会清掉新一轮调度。
+- `launch` 本身失败属于环境错误（例如协程上下文损坏）：复位后原样抛出，保持可观测性，不静默降级成「永远不刷新」。
 
 **batch 的语义。** `batch` 只做两件事：`batchDepth++` 和 try/finally 里 `batchDepth--`，归零时才 `scheduleFlush`。因此嵌套 batch 只有最外层触发刷新，中途任何一次写入都不会漏掉——脏标记在写的时候就落下了，只是执行被推迟。
 
@@ -319,15 +334,17 @@ sequenceDiagram
 
 - `Value<out T>` 只承诺 `val value: T`。`Observables` 继承它，于是 `Signal`/`Memo` 自动成为值；上层自己的常量类型实现同一个接口，就能和信号放进同一张订阅表。
 - `consume(sources, compute, write)` 把一次消费拆成三段：显式订阅 → 变更时算一次 → 交给写入回调。创建时同步执行一次，之后 `markDirty` 只把节点塞进 `pendingTasks`。
-- 订阅时用 `is Basic<*>` 取底层节点：常量实现没有节点，直接跳过，因此订阅表可以混常量与信号。
+- 订阅时用 `is Basic<*>` 取底层节点：常量实现没有节点，直接跳过，因此订阅表可以混常量与信号；**只有 `Signal`/`Memo` 会被订阅**，自定义 `Value` 实现需要响应变化时请用 signal/memo 包装。
 - `compute` 在 `emptyObserver` 上下文里执行，读到订阅表之外的值不会登记依赖。
+- 输出与上次成功写入相同时跳过 `write`：样式热路径上「输入变了但类名没变」不该触发一次宿主写。
+- 执行期间再次被标记（写入回调改了订阅源）会忽略这次自反馈并告警，否则微任务队列会无限循环。
 
 ```kotlin
 // 计算与写入分离：核心不碰 DOM，写入端由宿主注入
 consume(
     sources = listOf(width, visible),
-    compute = { if (visible.value) mapOf("--w" to "${width.value}px") else emptyMap() },
-    write = { vars -> vars.forEach { (name, value) -> host.style.setProperty(name, value) } },
+    compute = { if (visible.value) "--w: ${width.value}px" else "" },
+    write = { declaration -> host.setAttribute("style", declaration) },
 )
 ```
 
@@ -335,14 +352,15 @@ consume(
 
 - 初始执行异常直接抛给调用方；此时还没有挂任何订阅，不会留下半挂状态。
 - flush 期间的异常由调度器隔离记录，订阅保留——下一次上游变更仍会重算，不会变成静默失效的死句柄。
-- 同一批次内多次上游写入只产生一个待执行任务，因此只写一次。
+- 同一批次内多次上游写入只产生一个待执行任务，因此只写一次；输出没变时连这一次也跳过。
 - `dispose` 从上游 `observers` 与 `pendingTasks` 两侧摘除，幂等。
+- 写入失败时不会更新「上次输出」，下一次触发会重试同一个结果。
 
 **为什么这样设计。** 显式订阅让「谁会触发重算」可以静态阅读，也避免写入回调里的读取污染依赖图；把写入交给宿主，核心模块才能保持无 DOM 依赖，同时在无 UI 层的阶段也能单测验证。
 
 ## 10. 一次写入的完整链路
 
-把前面八节串起来，一次 `count.value = 1` 的实际路径是：
+把前面九节串起来，一次 `count.value = 1` 的实际路径是：
 
 1. `Signal.value` setter → `SignalNode.write(1)`；
 2. 等值短路：相同值直接返回，链路结束；
@@ -350,7 +368,7 @@ consume(
 4. 下游 Memo：若 eager 则同步重算并可能继续向下传播，否则只置 `dirty`；
 5. 下游 Effect / 消费者：塞进 `pendingTasks`，调用 `scheduleFlush()`；
 6. 三个短路条件（还在 batch 内 / 已有 flush 排队 / 队列为空）都不成立时，`scheduled = true` 并 `scope.launch`；
-7. 微任务里 `flushEffects`：复位 `scheduled`，快照清空队列，逐个 `execute()`，单个失败只记日志；
+7. 微任务里 `flushTasks`：复位 `scheduled`，快照清空队列，逐个 `execute()`，单个失败只记日志；
 8. Effect 在 `changeCurrentObserver(effect)` 里执行回调，读到的上游重新登记为它的 `sources`；消费者则按显式订阅表读值、算出结果并交给写入回调；
 9. 直到下一次写入前，图保持静止。
 
@@ -366,6 +384,10 @@ consume(
 | 消费者用显式订阅，不用执行时追踪 | 计算中读到的其他值不建立依赖 | 依赖可静态阅读；漏写订阅表会导致该值变更不触发重算 |
 | 消费者初始执行同步、异常外抛 | 绑定即写入一次 | 元素无闪烁；初始化失败直接暴露给调用方 |
 | 传播与 flush 都隔离单点失败 | 错误只进日志，不中断其余节点 | 图保持一致；错误可能被忽略，排障要看日志 |
+| 失败节点保留「未通知」标记 | 重算失败后下一次写入会重试 | 子树不会永久停在旧值；代价是失败期间每次写入都会再尝试一次 |
+| 消费者输出相等时跳过写入 | `compute` 结果与上次相同则不调用 `write` | 减少宿主写；`compute` 必须是纯函数，否则「相同」判断没有意义 |
+| 消费者忽略写入触发的自反馈 | 写入回调改订阅源时只告警一次 | 避免微任务死循环；写回自己的源属于调用方错误 |
+| `Signal` / `Memo` 的 `dispose` 不是终态 | 释放后仍可被重新读取/订阅 | 图可以复用已释放节点；需要终态语义时要额外加标记 |
 | 门面只委托 | `Signal.value` 与 `basicNode.read()` 两条入口 | 分层清晰；但绕过门面直接操作节点会破坏契约 |
 
 ## 附：符号索引
@@ -375,5 +397,5 @@ consume(
 | `signal` / `memo` / `effect` / `consume` / `untrack` / `batch` | index.kt | [api/index.md](api/index.md) |
 | `Value` / `Disposable` / `Basic` / `Signal` / `Memo` / `Effect` / `ValueConsumer` | types.kt | [api/types.md](api/types.md) |
 | `TrackingContext` / `PendingTask` / 节点三兄弟 / `notifyObservers` / `ValueConsumerNode` | core.kt | [api/core.md](api/core.md) |
-| `scheduleFlush` / `flushEffects` | scheduler.kt | [api/scheduler.md](api/scheduler.md) |
+| `scheduleFlush` / `flushTasks` | scheduler.kt | [api/scheduler.md](api/scheduler.md) |
 | 异常与 `logger` | utils.kt | [api/utils.md](api/utils.md) |

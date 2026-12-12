@@ -38,8 +38,9 @@ core/reactive/
 
 模块唯一的 public 函数集合：`signal`、`memo`、`effect`、`consume`、`untrack`、`batch`。
 职责只有「把工厂参数转成对应的 Node，再包一层门面」，不含任何图算法。
-两个容易忽略的行为：`effect` 创建时同步执行一次并把异常记日志后吞掉（保证调用方一定
-拿得到句柄）；`consume` 创建时同步执行一次、异常直接抛给调用方，之后只按显式订阅列表响应。
+三个容易忽略的行为：`effect` 创建时同步执行一次并把异常记日志后吞掉（保证调用方一定
+拿得到句柄）；`consume` 创建时同步执行一次、异常直接抛给调用方，之后只按显式订阅列表响应；
+`batch` 用 try/finally 维护深度计数器，异常路径也能正确回落。
 只想用 API 的读者看完这个文件就够了。
 
 ### `types.kt` — 门面层
@@ -49,7 +50,7 @@ core/reactive/
 `Basic` 只做两件事：把 `value` 转发给底层节点的 `read()`，以及 `dispose` 时
 先双向解绑再交给节点清理。写新门面类型时照抄这里的分层，不要把逻辑塞进门面。
 
-### `core.kt` — 节点模型（模块 60% 的实现）
+### `core.kt` — 节点模型（模块实现的主体）
 
 `TrackingContext` 全局追踪上下文、`ObservedNode`/`ObserverNode`/`WritableNode`
 三层接口、`PendingTask` 待办抽象、`BasicObservedNode`/`BasicObserverNode` 基类，
@@ -59,7 +60,7 @@ core/reactive/
 
 ### `scheduler.kt` — 调度
 
-`schedulerScope`（默认 `Dispatchers.Main`）、`scheduleFlush`、`flushEffects`
+`schedulerScope`（默认 `Dispatchers.Main`）、`scheduleFlush`、`flushTasks`
 与测试专用的 `resetSchedulerScope`。核心是三个短路条件——batch 未结束、已有 flush
 在排队、没有待执行任务——保证不重复提交、不空转；作用域不可用时复位 `scheduled`，
 避免后续写入永远调度不了。改调度行为必须同时看 `core.kt` 里各节点的 `markDirty` 登记逻辑。
@@ -81,10 +82,10 @@ core/reactive/
 | `UntrackTest.kt` | 阻止依赖登记、返回值透传、嵌套 untrack、与 batch 组合 |
 | `AsyncTest.kt` | 微任务调度时序、effect 合并、batch 后异步 flush、快速连续写入、协程内写入 |
 | `CircularDependencyTest.kt` | 直接/间接自引用抛 `CircularDependencyException`、eager 路径同样拦截、异常后依赖回滚、菱形共享不误报 |
-| `DisposableTest.kt` | 三个门面都实现 `Disposable`、dispose 幂等、dispose 后上下游关系被清理 |
+| `DisposableTest.kt` | 四个门面都实现 `Disposable`、dispose 幂等、dispose 后上下游关系被清理 |
 | `IntegrationTest.kt` | 多 API 协同：TODO 应用、表单级联、复杂依赖图、动态订阅、错误恢复、混合模式 |
-| `ValueConsumerTest.kt` | 同一消费者承载切类名/写变量、初始同步执行、批量合并、显式订阅边界、常量、重复订阅、释放与异常后订阅存活 |
-| `FailureIsolationTest.kt` | 单个下游重算异常不阻断兄弟节点标记、调度作用域取消后 `scheduled` 复位 |
+| `ValueConsumerTest.kt` | 同一消费者承载切类名/写变量、初始同步执行、批量合并、显式订阅边界、输出相等跳过、自反馈保护、常量、重复订阅、释放（含幂等）与异常后订阅存活 |
+| `FailureIsolationTest.kt` | 单个下游重算异常不阻断兄弟节点标记、失败后下一次写入会重试、调度作用域预取消/分发前取消后 `scheduled` 复位 |
 | `StressTest.kt` | 万级信号、深链、宽扇出、大批量 batch、创建销毁循环；只断言正确性不断言耗时 |
 
 ## 推荐阅读顺序
@@ -106,7 +107,7 @@ graph LR
     MD -->|Memo| R["下游 Memo 标脏"]
     MD -->|Effect / ValueConsumer| P["pendingTasks 登记"]
     P --> SF["scheduleFlush"]
-    SF -->|微任务| FL["flushEffects<br/>快照 + 清空 + 异常隔离"]
+    SF -->|微任务| FL["flushTasks<br/>快照 + 清空 + 异常隔离"]
     FL --> EX["EffectNode.execute<br/>重建 sources"]
     FL --> CW["ValueConsumerNode.execute<br/>compute → write"]
     R --> RD["下次 read() 时 recompute"]

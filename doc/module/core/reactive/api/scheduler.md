@@ -40,13 +40,13 @@
 @Test
 fun test() = runTest {
     resetSchedulerScope(this)  // this 即 TestScope
-    // ... 测试逻辑，runCurrent() 将正确驱动 effect flush
+    // ... 测试逻辑，runCurrent() 将正确驱动 flush
 }
 ```
 
 | 标签 | 内容 |
 |---|---|
-| `@param scope` | 用于执行 effect flush 的协程作用域 |
+| `@param scope` | 用于执行 flush 的协程作用域 |
 | `@since` | 0.0.1 |
 
 > 该函数是 `internal`：只有与本模块同包的测试能直接调用，外部模块不可见。
@@ -64,7 +64,8 @@ fun test() = runTest {
   - [batch](index.md#f-batch) 深度大于 0 时直接返回，把 flush 推迟到最外层 batch 结束；
   - [TrackingContext.scheduled](core.md#m-trackingcontext-scheduled) 防止同一轮重复提交协程任务；
   - 没有待执行任务时不创建协程，避免空转；
-  - 作用域已取消或启动失败时复位 `scheduled`：协程体不会执行，不复位会让后续写入永远无法再调度。
+  - 协程体没有机会执行时（作用域已取消 / 分发失败）复位 `scheduled`，否则后续写入会被永久短路；
+    启动本身失败属于环境错误，复位后原样抛出，保持可观测。
 
 | 标签 | 内容 |
 |---|---|
@@ -72,8 +73,8 @@ fun test() = runTest {
 
 ---
 
-<a id="f-flusheffects"></a>
-### `flushEffects()`
+<a id="f-flushtasks"></a>
+### `flushTasks()`
 
 **internal** · 私有函数
 
@@ -96,4 +97,4 @@ fun test() = runTest {
 | `schedulerScope` | internal | [p-schedulerscope](#p-schedulerscope) |
 | `resetSchedulerScope` | internal | [f-resetschedulerscope](#f-resetschedulerscope) |
 | `scheduleFlush` | internal | [f-scheduleflush](#f-scheduleflush) |
-| `flushEffects` | internal, private | [f-flusheffects](#f-flusheffects) |
+| `flushTasks` | internal, private | [f-flushtasks](#f-flushtasks) |

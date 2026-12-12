@@ -24,7 +24,8 @@ interface Disposable {
  *
  * 关键设计点：
  * - 协变声明：`Value<String>` 可以作为 `Value<Any>` 传给只读消费者
- * - 只承诺「能读到当前值」；依赖追踪、释放等能力由具体实现补充
+ * - 只承诺「能读到当前值」；能被订阅的是 [Signal] 与 [Memo]，
+ *   自定义实现只会被当作常量读取，需要响应变化时用 signal / memo 包装
  *
  * @author lignting
  * @since 0.0.1
