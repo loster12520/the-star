@@ -41,14 +41,15 @@ internal object TrackingContext {
     var batchDepth: Int = 0
 
     /**
-     * 当前生效的[EffectNode]池。
+     * 当前积压的待执行任务池。
      *
-     * [effect]调用时，会往池内注入其[EffectNode]；调用[EffectNode.dispose]时会从池内移除。
+     * [effect]与值消费者在收到脏标记后把自己登记进来，由调度器在微任务中批量执行；
+     * 调用[EffectNode.dispose]或消费者释放时会从池内移除。
      *
      * @author lignting
      * @since 0.0.1
      */
-    val pendingEffects: MutableSet<EffectNode> = mutableSetOf()
+    val pendingTasks: MutableSet<PendingTask> = mutableSetOf()
 
     /**
      * 是否有effectNode正在执行。
@@ -81,6 +82,21 @@ internal fun <T : Any> ObserverNode?.changeCurrentObserver(callback: () -> T): T
     } finally {
         TrackingContext.currentObserver = prev
     }
+}
+
+/**
+ * 可被调度器批量执行的待办任务。
+ *
+ * [EffectNode] 与消费者节点都实现该接口，调度器只依赖「执行一次」这一最小能力，
+ * 不关心任务内部是副作用还是值写入。
+ *
+ * @author lignting
+ * @since 0.0.1
+ */
+internal interface PendingTask {
+
+    /** 在 flush 阶段执行一次；同一批次内被多次标记也只执行一次。 */
+    fun execute()
 }
 
 /**
@@ -458,7 +474,7 @@ internal class MemoNode<T>(
  */
 internal class EffectNode(
     private val callback: () -> Unit
-) : BasicObserverNode(), ObserverNode, Disposable {
+) : BasicObserverNode(), ObserverNode, PendingTask, Disposable {
 
     /** 是否已释放；释放后不再响应脏标记与调度。 */
     private var disposed: Boolean = false
@@ -470,7 +486,7 @@ internal class EffectNode(
      */
     override fun markDirty() {
         if (disposed) return
-        TrackingContext.pendingEffects.add(this)
+        TrackingContext.pendingTasks.add(this)
         scheduleFlush()
     }
 
@@ -479,7 +495,7 @@ internal class EffectNode(
      *
      * 关键设计点：依赖通过[cleanupSourcesSafety]重建，异常时保留旧依赖。
      */
-    fun execute() {
+    override fun execute() {
         if (disposed) return
         cleanupSourcesSafety {
             changeCurrentObserver(callback)
@@ -493,6 +509,6 @@ internal class EffectNode(
         if (disposed) return
         disposed = true
         cleanupSources()
-        TrackingContext.pendingEffects.remove(this)
+        TrackingContext.pendingTasks.remove(this)
     }
 }

@@ -39,16 +39,16 @@ internal fun resetSchedulerScope(scope: CoroutineScope) {
     // 重置全局状态，防止前一个测试留下的脏状态污染当前测试
     TrackingContext.scheduled = false
     TrackingContext.batchDepth = 0
-    TrackingContext.pendingEffects.clear()
+    TrackingContext.pendingTasks.clear()
 }
 
 /**
- * 按需调度一次 effect flush。
+ * 按需调度一次 flush。
  *
  * 关键设计点：
  * - batch 深度大于 0 时直接返回，把 flush 推迟到最外层 batch 结束
  * - [TrackingContext.scheduled] 防止同一轮重复提交协程任务
- * - 没有待执行 effect 时不创建协程，避免空转
+ * - 没有待执行任务时不创建协程，避免空转
  *
  * @author lignting
  * @since 0.0.1
@@ -57,7 +57,7 @@ internal fun scheduleFlush() {
     if (
         TrackingContext.batchDepth > 0 ||
         TrackingContext.scheduled ||
-        TrackingContext.pendingEffects.isEmpty()
+        TrackingContext.pendingTasks.isEmpty()
     )
         return
 
@@ -68,11 +68,11 @@ internal fun scheduleFlush() {
 }
 
 /**
- * 批量执行当前积压的 effect。
+ * 批量执行当前积压的任务。
  *
  * 关键设计点：
- * - 先快照再清空，执行期间新产生的 effect 留到下一轮处理
- * - 单个 effect 的异常被隔离记录，不影响同批其他 effect
+ * - 先快照再清空，执行期间新产生的任务留到下一轮处理
+ * - 单个任务的异常被隔离记录，不影响同批其他任务
  *
  * @author lignting
  * @since 0.0.1
@@ -80,15 +80,15 @@ internal fun scheduleFlush() {
 private fun flushEffects() {
     TrackingContext.scheduled = false
 
-    // 快照并清空（执行期间可能有新 effect 加入）
-    val effects = TrackingContext.pendingEffects.toList()
-    TrackingContext.pendingEffects.clear()
+    // 快照并清空（执行期间可能有新任务加入）
+    val tasks = TrackingContext.pendingTasks.toList()
+    TrackingContext.pendingTasks.clear()
 
-    for (effect in effects) {
+    for (task in tasks) {
         try {
-            effect.execute()
+            task.execute()
         } catch (e: Throwable) {
-            logger.error { "Error while flushing effect: $e" }
+            logger.error { "Error while flushing task: $e" }
         }
     }
 }
